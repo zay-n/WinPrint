@@ -34,10 +34,12 @@ const WEB_CLIENT_ID =
   '270826652071-0nd7ju81r4ets6gfdh41ld2b226h37nr.apps.googleusercontent.com';
 
 // ---------------------------------------------------------------------------
-// Drive scope required for reading CSV files
+// Drive scope. Archiving moves a CSV between folders (files.update), which is a
+// write: with drive.readonly Google rejects every move with HTTP 403 even
+// though listing and downloading work. drive.file is not enough either, because
+// the CSVs are created by Winsoft / the office PC, not by this app.
 // ---------------------------------------------------------------------------
-const DRIVE_READONLY_SCOPE =
-  'https://www.googleapis.com/auth/drive.readonly';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 
 // ---------------------------------------------------------------------------
 // Configuration state — configure() must be called before any other method.
@@ -75,7 +77,7 @@ export interface AuthError {
 export function configure(): void {
   GoogleSignin.configure({
     webClientId: WEB_CLIENT_ID,
-    scopes: [DRIVE_READONLY_SCOPE],
+    scopes: [DRIVE_SCOPE],
     offlineAccess: false,
   });
   _configured = true;
@@ -228,26 +230,71 @@ export function getCurrentUserSync(): GoogleUser | null {
   }
 }
 
+/** Error code thrown when a token could not be fetched because the device is offline. */
+export const TOKEN_NETWORK_ERROR = 'TOKEN_NETWORK_ERROR';
+
+// The native module keeps ONE pending promise per operation: a second
+// getTokens() / signInSilently() issued while the first is running rejects the
+// first one. All token work is therefore run strictly one after another.
+const TOKEN_OPERATION_TIMEOUT_MS = 60_000;
+let tokenQueue: Promise<unknown> = Promise.resolve();
+
+function runTokenOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const run = tokenQueue.then(() => {
+    // A native call that never settles must not block Drive until app restart.
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject({ code: 'TOKEN_TIMEOUT', message: 'Google token request timed out.' }),
+        TOKEN_OPERATION_TIMEOUT_MS,
+      );
+    });
+    return Promise.race([operation(), timeout]).finally(() => clearTimeout(timer));
+  });
+  tokenQueue = run.catch(() => undefined);
+  return run;
+}
+
+function isNetworkFailure(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  // '7' is CommonStatusCodes.NETWORK_ERROR; GoogleAuthUtil reports "NetworkError".
+  return String(e?.code ?? '') === '7' || /network ?error/i.test(String(e?.message ?? ''));
+}
+
 /**
  * Get a valid Drive access token for the currently signed-in Google account.
  *
  * This is the ONLY method that should be used to obtain access tokens for
- * Google Drive API calls. It always calls getTokens() on the native layer,
- * which returns a cached-but-fresh token (the native SDK handles refresh
- * automatically).
+ * Google Drive API calls. Google Play services returns its cached token and
+ * replaces it when it knows it has expired; a token rejected by Drive must be
+ * dropped with clearCachedAccessToken() first.
  *
  * ACCESS TOKENS ARE NEVER STORED IN ZUSTAND OR ASYNCSTORAGE.
- * They are fetched on-demand here for every Drive request.
  *
- * Returns null if no Google account is currently signed in.
+ * Returns null if Google needs the user to sign in again. Throws
+ * {code: TOKEN_NETWORK_ERROR} when the device is offline, which reconnecting
+ * would not fix.
  */
 export async function getValidAccessToken(): Promise<string | null> {
   if (!_configured) configure();
   try {
-    // GoogleSignin.getTokens() handles token refresh natively.
+    return await runTokenOperation(fetchAccessToken);
+  } catch (error: unknown) {
+    const e = error as { code?: string; message?: string };
+    console.warn('[WinPrint][Auth] Silent Drive authorization restore failed:', e?.code, e?.message);
+    if (isNetworkFailure(error)) {
+      throw { code: TOKEN_NETWORK_ERROR, message: 'No connection to Google.' };
+    }
+    return null;
+  }
+}
+
+async function fetchAccessToken(): Promise<string | null> {
+  try {
     const tokens = await GoogleSignin.getTokens();
     if (tokens.accessToken) return tokens.accessToken;
   } catch (error: unknown) {
+    if (isNetworkFailure(error)) throw error;
     const e = error as { code?: string; message?: string };
     console.warn('[WinPrint][Auth] getTokens failed; checking for a restorable Google session:', e?.code, e?.message);
   }
@@ -255,42 +302,44 @@ export async function getValidAccessToken(): Promise<string | null> {
   // A Firebase session can outlive the native Google user cache. Make one
   // silent restoration attempt when Google reports a prior account; never
   // open interactive UI from a Drive request.
-  try {
-    if (!GoogleSignin.hasPreviousSignIn()) return null;
-    const silent = await GoogleSignin.signInSilently();
-    if (!silent || !('data' in silent) || !silent.data) return null;
-    const tokens = await GoogleSignin.getTokens();
-    return tokens.accessToken || null;
-  } catch (error: unknown) {
-    const e = error as { code?: string; message?: string };
-    console.warn('[WinPrint][Auth] Silent Drive authorization restore failed:', e?.code, e?.message);
-    return null;
-  }
+  if (!GoogleSignin.hasPreviousSignIn()) return null;
+  const silent = await GoogleSignin.signInSilently();
+  if (!silent || !('data' in silent) || !silent.data) return null;
+  const tokens = await GoogleSignin.getTokens();
+  return tokens.accessToken || null;
 }
 
 /** Canonical name used by DriveClient for Drive-scoped OAuth credentials. */
 export const getValidDriveAccessToken = getValidAccessToken;
 
 /**
- * Clear the cached Google OAuth access token.
- *
- * Call this when a Drive API request returns HTTP 401, before retrying.
- * The native Google Sign-In SDK will obtain a fresh token on the next
- * getTokens() call.
+ * Drop an access token that Drive rejected with HTTP 401, so the next
+ * getValidAccessToken() obtains a new one. Only that exact token is dropped: a
+ * newer token already obtained for another request is left alone.
  */
-export async function clearCachedAccessToken(): Promise<void> {
+export async function clearCachedAccessToken(rejectedToken: string): Promise<void> {
   if (!_configured) configure();
   try {
-    // getTokens() first to get the current token value for clearCachedToken()
-    const tokens = await GoogleSignin.getTokens();
-    if (tokens.accessToken) {
-      await GoogleSignin.clearCachedAccessToken(tokens.accessToken);
-      console.log('[WinPrint][Auth] Drive token cache cleared for 401 retry');
-    }
+    await runTokenOperation(() => GoogleSignin.clearCachedAccessToken(rejectedToken));
+    console.log('[WinPrint][Auth] Rejected Drive token removed from cache');
   } catch (error: unknown) {
     // Non-fatal — best effort cache clear
     const e = error as { code?: string; message?: string };
     console.warn('[WinPrint][Auth] clearCachedAccessToken failed (non-fatal):', e?.code, e?.message);
+  }
+}
+
+/**
+ * True when the signed-in Google account has granted the Drive access needed to
+ * move files. Accounts connected before that access was requested only hold
+ * drive.readonly and must reconnect once.
+ */
+export function hasDriveWriteAccess(): boolean {
+  if (!_configured) configure();
+  try {
+    return GoogleSignin.getCurrentUser()?.scopes?.includes(DRIVE_SCOPE) ?? false;
+  } catch {
+    return false;
   }
 }
 

@@ -22,7 +22,8 @@ import type { UserProfile, Customer } from '../services/auth/FirebaseAuthService
 import * as FirebaseAuthService from '../services/auth/FirebaseAuthService';
 import * as DriveService from '../services/drive/DriveService';
 import type { DriveFile } from '../services/drive/DriveClient';
-import { DriveAuthError } from '../services/drive/DriveClient';
+import { DriveApiError, DriveAuthError } from '../services/drive/DriveClient';
+import { driveErrorMessage } from '../services/drive/driveErrorMessages';
 import type { Receipt } from '../models/Receipt';
 import type { BusinessProfile, A4Template, ThermalTemplate } from '../models/Profile';
 import { DEFAULT_BUSINESS_PROFILE, DEFAULT_A4_TEMPLATE, DEFAULT_THERMAL_TEMPLATE } from '../models/Profile';
@@ -86,7 +87,8 @@ interface AuthActions {
   signIn: () => Promise<void>;
   signOut: () => Promise<void>;
   restoreSession: () => Promise<void>;
-  reconnectGoogleDrive: () => Promise<void>;
+  /** Restore Drive access, asking the user only if needed. Resolves true once Drive is usable. */
+  reconnectGoogleDrive: () => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +252,8 @@ export interface CsvProgress {
   printedCount: number;
   archiveStatus: 'PENDING' | 'ARCHIVING' | 'ARCHIVED' | 'FAILED';
   archiveError?: string;
+  /** The move failed because the Google account must be reconnected first. */
+  archiveNeedsReconnect?: boolean;
   /** When the move to the Printed folder succeeded. */
   archivedAt?: number;
 }
@@ -266,7 +270,27 @@ export interface ReprintAttempt {
   error?: string;
 }
 
+/** Printed records of an account that is signed out. Never shown to another account. */
+export interface HeldRecords {
+  queue: QueueItem[];
+  csvProgress: Record<string, CsvProgress>;
+}
+
+/** One account's Incoming and Printed folder choice. */
+type FolderChoice = Pick<DriveState,
+  'sourceFolderId' | 'sourceFolderName' | 'sourceFolderPath' |
+  'archiveFolderId' | 'archiveFolderName' | 'archiveFolderPath'>;
+
+interface FolderOwnerState {
+  /** Lower-case email of the account the current folder choice belongs to. */
+  folderAccount: string | null;
+  /** Folder choices of the other accounts used on this device, by lower-case email. */
+  accountFolders: Record<string, FolderChoice>;
+}
+
 interface QueueState {
+  /** Keyed by lower-case account email; restored when that account signs in again. */
+  heldRecords: Record<string, HeldRecords>;
   queue: QueueItem[];
   csvProgress: Record<string, CsvProgress>;
   reprintHistory: ReprintAttempt[];
@@ -283,8 +307,13 @@ interface QueueActions {
   retryFailedPrints: (identities?: string[]) => void;
   cancelQueueItem: (identity: string) => boolean;
   retryArchive: (driveFileId: string) => Promise<void>;
+  /** Reconnect Google Drive, then retry only the Drive move. Never prints. */
+  reconnectAndRetryArchive: (driveFileId: string) => Promise<boolean>;
   resumePendingArchives: () => Promise<void>;
+  /** Clears history, except CSVs that are printed (even partly) but not archived yet. */
   clearHistory: () => void;
+  /** Bring back what was kept when the signed-in account last signed out. */
+  restoreHeldRecords: () => void;
   /**
    * Print QUEUED receipts one after another. With `identities`, only those
    * receipts are printed; everything else stays queued.
@@ -362,6 +391,7 @@ type AppStore = ProfileState &
   AuthState &
   AuthActions &
   DriveState &
+  FolderOwnerState &
   DriveActions &
   CsvState &
   CsvActions &
@@ -378,6 +408,64 @@ type AppStore = ProfileState &
   HydrationState &
   HydrationActions;
 
+
+const accountKey = (email?: string | null) => email?.trim().toLowerCase() || null;
+
+/**
+ * What must survive so that no receipt is printed twice and no printed CSV is
+ * forgotten. Receipts still waiting to print are not included.
+ */
+function printedRecords(state: HeldRecords, unarchivedOnly: boolean): HeldRecords {
+  const queue = state.queue.filter(item => {
+    if (item.status !== 'PRINTED' && item.status !== 'PRINTING') return false;
+    if (!unarchivedOnly) return true;
+    const progress = state.csvProgress[item.receipt.sourceFile?.driveFileId ?? ''];
+    return Boolean(progress) && progress.archiveStatus !== 'ARCHIVED';
+  });
+  const files = new Set(queue.map(item => item.receipt.sourceFile?.driveFileId));
+  const csvProgress = Object.fromEntries(
+    Object.entries(state.csvProgress).filter(([fileId, progress]) =>
+      (progress.printedCount > 0 || files.has(fileId)) &&
+      !(unarchivedOnly && progress.archiveStatus === 'ARCHIVED'),
+    ),
+  );
+  return { queue, csvProgress };
+}
+
+/**
+ * Folder state for the account that is signing in. A different account gets its
+ * own saved folders, or none, never the previous account's.
+ */
+function foldersForAccount(state: AppStore, email?: string | null): Partial<AppStore> {
+  const account = accountKey(email);
+  if (!account || state.folderAccount === account) return {};
+  // Folders saved before choices were kept per account belong to this account.
+  if (!state.folderAccount) return { folderAccount: account };
+
+  const { [account]: saved, ...accountFolders } = state.accountFolders;
+  accountFolders[state.folderAccount] = {
+    sourceFolderId: state.sourceFolderId,
+    sourceFolderName: state.sourceFolderName,
+    sourceFolderPath: state.sourceFolderPath,
+    archiveFolderId: state.archiveFolderId,
+    archiveFolderName: state.archiveFolderName,
+    archiveFolderPath: state.archiveFolderPath,
+  };
+  return {
+    folderAccount: account,
+    accountFolders,
+    sourceFolderId: saved?.sourceFolderId ?? null,
+    sourceFolderName: saved?.sourceFolderName ?? null,
+    sourceFolderPath: saved?.sourceFolderPath ?? null,
+    sourceFolderValid: true,
+    archiveFolderId: saved?.archiveFolderId ?? null,
+    archiveFolderName: saved?.archiveFolderName ?? null,
+    archiveFolderPath: saved?.archiveFolderPath ?? null,
+    archiveFolderValid: true,
+    csvFiles: [],
+    archiveFiles: [],
+  };
+}
 
 export const useAppStore = create<AppStore>()(
   persist(
@@ -491,6 +579,7 @@ export const useAppStore = create<AppStore>()(
 
           console.log('[WinPrint][Auth] Sign-in SUCCESS: All stages complete');
           set({
+            ...foldersForAccount(get(), result.user.email),
             user: result.user,
             authProfile,
             customer,
@@ -500,6 +589,8 @@ export const useAppStore = create<AppStore>()(
             signInLoading: false,
             signInError: null,
           });
+          get().restoreHeldRecords();
+          void get().resumePendingArchives();
 
           // Automatically ensure device is registered for monitoring if Incoming folder is set
           if (get().sourceFolderId) {
@@ -516,6 +607,7 @@ export const useAppStore = create<AppStore>()(
       },
 
       signOut: async () => {
+        const account = accountKey(get().user?.email ?? get().authProfile?.email);
         try {
           await FirebaseAuthService.signOutFirebase();
         } catch {
@@ -523,6 +615,10 @@ export const useAppStore = create<AppStore>()(
         }
         try { await GoogleAuthService.signOut(); } catch { /* best effort */ }
         MonitoringService.disconnect();
+        if (account) {
+          // Keep printed and archive-pending records for this account only.
+          set(state => ({ heldRecords: { ...state.heldRecords, [account]: printedRecords(state, false) } }));
+        }
         set({
           user: null,
           authProfile: null,
@@ -530,8 +626,9 @@ export const useAppStore = create<AppStore>()(
           accessToken: null,
           driveNeedsReauth: false,
           driveAccessChecked: false,
-          // Note: Canonical folder preferences (sourceFolderId, archiveFolderId)
-          // are preserved across sessions so re-signing in does not wipe them.
+          // Folder choices stay, marked as this account's, so signing in again
+          // does not wipe them; another account gets its own at sign-in.
+          folderAccount: get().folderAccount ?? account,
           folders: [],
           csvFiles: [],
           archiveFiles: [],
@@ -601,6 +698,7 @@ export const useAppStore = create<AppStore>()(
             }
 
             set({
+              ...foldersForAccount(get(), googleUser.email),
               user: googleUser,
               authProfile,
               customer,
@@ -613,6 +711,7 @@ export const useAppStore = create<AppStore>()(
                 : get().driveAccessChecked,
               signInError: null,
             });
+            get().restoreHeldRecords();
             console.log('[WinPrint][Auth] Session restored successfully via Firebase Auth');
 
           } else {
@@ -642,35 +741,64 @@ export const useAppStore = create<AppStore>()(
             await GoogleAuthService.signOut();
             googleUser = null;
           }
-          let token = await GoogleAuthService.getValidDriveAccessToken();
+          // Tokens granted before file moves were requested are read-only. They
+          // look valid, so check the granted access, not just the token.
+          let token = GoogleAuthService.hasDriveWriteAccess()
+            ? await GoogleAuthService.getValidDriveAccessToken()
+            : null;
           googleUser = GoogleAuthService.getCurrentUserSync();
           if (token && firebaseEmail && googleUser && googleUser.email.toLowerCase() !== firebaseEmail) {
             await GoogleAuthService.signOut();
             token = null;
           }
-          if (!token) {
+
+          const authorizeInteractively = async () => {
             const result = await GoogleAuthService.signIn();
             if (!result.idToken) throw new Error('Google Sign-In returned no ID token.');
             if (firebaseEmail && result.user.email.toLowerCase() !== firebaseEmail) {
               await GoogleAuthService.signOut();
               throw new Error('Choose the Google account associated with your signed-in app account.');
             }
-            token = await GoogleAuthService.getValidDriveAccessToken();
-          }
-          if (!token) throw new Error('Google Drive did not return an access token.');
+            if (!GoogleAuthService.hasDriveWriteAccess()) {
+              throw new DriveAuthError('Drive access was not granted.', 'SCOPE');
+            }
+            if (!(await GoogleAuthService.getValidDriveAccessToken())) {
+              throw new DriveAuthError('Google Drive did not return an access token.');
+            }
+          };
+
+          if (!token) await authorizeInteractively();
           set({ driveNeedsReauth: false });
           await get().validateSavedFolders();
+          if (token && get().driveNeedsReauth) {
+            // Google returned a token silently but Drive rejects it (for example
+            // after access was revoked): ask the user, once.
+            await authorizeInteractively();
+            set({ driveNeedsReauth: false });
+            await get().validateSavedFolders();
+          }
+          return !get().driveNeedsReauth;
         } catch (e: unknown) {
           const err = e as { code?: string; message?: string };
+          console.warn('[WinPrint][Auth] reconnectGoogleDrive failed:', err?.code, err?.message);
+          if (err?.code === GoogleAuthService.TOKEN_NETWORK_ERROR || err?.code === '7') {
+            // Offline: reconnecting is not what is missing, so leave the state as it was.
+            set({ driveError: driveErrorMessage(new DriveApiError(0, 'offline', 'NETWORK')) });
+            return false;
+          }
           set({
             driveNeedsReauth: true,
-            driveError: 'Google Drive authorization needs attention.',
+            driveError: err?.code === 'CANCELLED'
+              ? 'Google Drive was not reconnected. Tap Reconnect Google Drive to try again.'
+              : driveErrorMessage(e),
           });
-          console.warn('[WinPrint][Auth] reconnectGoogleDrive failed:', err?.code, err?.message);
+          return false;
         }
       },
 
       // â”€â”€ Drive initial state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+      folderAccount: null,
+      accountFolders: {},
       sourceFolderId: null,
       sourceFolderName: null,
       sourceFolderPath: null,
@@ -703,12 +831,9 @@ export const useAppStore = create<AppStore>()(
           set({ folders, foldersLoading: false, driveAccessChecked: true, driveNeedsReauth: false });
         } catch (e: unknown) {
           const isDriveAuthError = e instanceof DriveAuthError;
-          const err = e as { message?: string };
           set({
             foldersLoading: false,
-            driveError: isDriveAuthError
-              ? 'Google Drive authorization needs attention.'
-              : (err?.message ?? 'Failed to load folders.'),
+            driveError: driveErrorMessage(e, 'Failed to load folders.'),
             driveNeedsReauth: isDriveAuthError,
             driveAccessChecked: isDriveAuthError ? true : get().driveAccessChecked,
           });
@@ -778,7 +903,11 @@ export const useAppStore = create<AppStore>()(
             }
             const err = e as { status?: number; statusCode?: number };
             const status = err?.status ?? err?.statusCode;
-            if (status === 404 || status === 403) {
+            // Google also uses 403 for rate limiting, which says nothing about the folder.
+            const inaccessible = e instanceof DriveApiError
+              ? e.kind === 'NOT_FOUND' || e.kind === 'PERMISSION'
+              : status === 404 || status === 403;
+            if (inaccessible) {
               set({
                 sourceFolderValid: false,
                 driveError: 'Access to the configured source folder was revoked or it was deleted.',
@@ -829,12 +958,9 @@ export const useAppStore = create<AppStore>()(
           set({ csvLoading: false, driveAccessChecked: true, driveNeedsReauth: false });
         } catch (e: unknown) {
           const isDriveAuthError = e instanceof DriveAuthError;
-          const err = e as { message?: string };
           set({
             csvLoading: false,
-            driveError: isDriveAuthError
-              ? 'Google Drive authorization needs attention.'
-              : (err?.message ?? 'Failed to list CSV files.'),
+            driveError: driveErrorMessage(e, 'Failed to list CSV files.'),
             driveNeedsReauth: isDriveAuthError,
             driveAccessChecked: isDriveAuthError ? true : get().driveAccessChecked,
           });
@@ -949,9 +1075,7 @@ export const useAppStore = create<AppStore>()(
           console.error(`[WinPrint][Queue] downloadAndParse failed for ${file.id}:`, err?.message);
           set({
             parseLoading: false,
-            csvError: isDriveAuthError
-              ? 'Google Drive authorization needs attention.'
-              : (err?.message ?? 'Failed to parse CSV.'),
+            csvError: driveErrorMessage(e, 'Failed to parse CSV.'),
             driveNeedsReauth: isDriveAuthError,
             driveAccessChecked: isDriveAuthError ? true : get().driveAccessChecked,
           });
@@ -1176,6 +1300,7 @@ export const useAppStore = create<AppStore>()(
       // â”€â”€ Queue & Archive initial state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       queue: [],
       csvProgress: {},
+      heldRecords: {},
       reprintHistory: [],
 
       // â”€â”€ Queue & Archive actions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1463,7 +1588,7 @@ export const useAppStore = create<AppStore>()(
         set(state => ({
           csvProgress: {
             ...state.csvProgress,
-            [driveFileId]: { ...state.csvProgress[driveFileId], archiveStatus: 'ARCHIVING', archiveError: undefined }
+            [driveFileId]: { ...state.csvProgress[driveFileId], archiveStatus: 'ARCHIVING', archiveError: undefined, archiveNeedsReconnect: undefined }
           }
         }));
 
@@ -1475,6 +1600,8 @@ export const useAppStore = create<AppStore>()(
         try {
           await DriveService.moveFile(driveFileId, prog.sourceFolderId, archiveFolderId);
           console.log(`[WinPrint][Archive] Move succeeded â€” ${driveFileId} confirmed in Printed folder`);
+          // Signed out while the move was running: the kept record finishes it at next sign-in.
+          if (!get().csvProgress[driveFileId]) return;
           set(state => ({
             driveAccessChecked: true,
             driveNeedsReauth: false,
@@ -1491,18 +1618,18 @@ export const useAppStore = create<AppStore>()(
           }));
           void get().refreshDriveListings();
         } catch (e: unknown) {
+          if (!get().csvProgress[driveFileId]) return;
           const isDriveAuthError = e instanceof DriveAuthError;
-          const msg = isDriveAuthError
-            ? 'Archive failed: Google Drive authorization needs attention.'
-            : (e instanceof Error ? e.message : String(e));
+          const msg = driveErrorMessage(e, String(e));
+          const kind = isDriveAuthError || e instanceof DriveApiError ? e.kind : 'UNKNOWN';
           console.error(
             `[WinPrint][Archive] Move FAILED â€” driveFileId: ${driveFileId}, ` +
-            `error: ${msg}, isDriveAuthError: ${isDriveAuthError}`,
+            `kind: ${kind}, needsReconnect: ${isDriveAuthError}`,
           );
           set(state => ({
             csvProgress: {
               ...state.csvProgress,
-              [driveFileId]: { ...state.csvProgress[driveFileId], archiveStatus: 'FAILED', archiveError: msg }
+              [driveFileId]: { ...state.csvProgress[driveFileId], archiveStatus: 'FAILED', archiveError: msg, archiveNeedsReconnect: isDriveAuthError || undefined }
             },
             driveNeedsReauth: isDriveAuthError ? true : state.driveNeedsReauth,
             driveAccessChecked: isDriveAuthError ? true : state.driveAccessChecked,
@@ -1510,6 +1637,12 @@ export const useAppStore = create<AppStore>()(
         } finally {
           archiveMovesInFlight.delete(driveFileId);
         }
+      },
+
+      reconnectAndRetryArchive: async (driveFileId: string) => {
+        if (!(await get().reconnectGoogleDrive())) return false;
+        await get().retryArchive(driveFileId);
+        return true;
       },
 
       resumePendingArchives: async () => {
@@ -1525,7 +1658,29 @@ export const useAppStore = create<AppStore>()(
       },
 
       clearHistory: () => {
-        set({ queue: [], csvProgress: {}, reprintHistory: [] });
+        set(state => ({ ...printedRecords(state, true), reprintHistory: [] }));
+      },
+
+      restoreHeldRecords: () => {
+        const account = accountKey(get().user?.email);
+        const held = account ? get().heldRecords[account] : undefined;
+        if (!account || !held) return;
+        set(state => {
+          const heldRecords = { ...state.heldRecords };
+          delete heldRecords[account];
+          const current = new Set(state.queue.map(item => item.identity));
+          const queue = held.queue
+            .filter(item => !current.has(item.identity))
+            // Signed out mid-print: the outcome was never confirmed.
+            .map(item => item.status === 'PRINTING'
+              ? { ...item, status: 'FAILED' as PrintStatus, error: INTERRUPTED_PRINT_ERROR, completedAt: Date.now() }
+              : item);
+          return {
+            heldRecords,
+            queue: [...queue, ...state.queue],
+            csvProgress: { ...held.csvProgress, ...state.csvProgress },
+          };
+        });
       },
 
       processQueue: async (identities?: string[]) => {
@@ -1785,9 +1940,7 @@ export const useAppStore = create<AppStore>()(
           return true;
         } catch (e: unknown) {
           const isDriveAuthError = e instanceof DriveAuthError;
-          const msg = isDriveAuthError
-            ? 'Google Drive authorization needs attention.'
-            : (e instanceof Error ? e.message : String(e));
+          const msg = driveErrorMessage(e, String(e));
           set({
             deferredLoadingId: null,
             deferredError: `Failed to enqueue "${fileName || fileId}": ${msg}`,
@@ -1820,10 +1973,13 @@ export const useAppStore = create<AppStore>()(
         archiveFolderId: state.archiveFolderId,
         archiveFolderName: state.archiveFolderName,
         archiveFolderPath: state.archiveFolderPath,
+        folderAccount: state.folderAccount,
+        accountFolders: state.accountFolders,
 
         // Queue and processing
         queue: state.queue,
         csvProgress: state.csvProgress,
+        heldRecords: state.heldRecords,
         reprintHistory: state.reprintHistory,
 
         // Monitoring state persisted across restarts

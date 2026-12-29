@@ -64,6 +64,15 @@ export interface ReceiptGroup {
   archiveError?: string;
 }
 
+/** The move cannot succeed until the user reconnects Google Drive. */
+export function archiveNeedsReconnect(progress?: CsvProgress): boolean {
+  return progress?.archiveStatus === 'FAILED' && Boolean(
+    progress.archiveNeedsReconnect ||
+    // Records saved by versions that only stored this text.
+    progress.archiveError?.includes('authorization needs attention'),
+  );
+}
+
 const fileIdOf = (q: QueueItem) => q.receipt?.sourceFile?.driveFileId;
 
 export function csvDisplayStatus(

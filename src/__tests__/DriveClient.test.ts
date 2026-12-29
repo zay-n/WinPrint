@@ -80,10 +80,13 @@ describe('DriveClient token lifecycle', () => {
     expect(GoogleAuthService.clearCachedAccessToken).toHaveBeenCalledTimes(1);
   });
 
-  it('surfaces an initial 403 as recoverable Drive authorization', async () => {
-    global.fetch = jest.fn().mockResolvedValueOnce(response(403, {error: {message: 'insufficient permissions'}}));
+  it('does not treat a permission-denied 403 as an authorization problem or retry it', async () => {
+    global.fetch = jest.fn().mockResolvedValueOnce(response(403, {
+      error: {message: 'No access', errors: [{reason: 'insufficientFilePermissions'}]},
+    }));
 
-    await expect(DriveClient.listFolders('root')).rejects.toBeInstanceOf(DriveAuthError);
+    await expect(DriveClient.listFolders('root')).rejects.toMatchObject({name: 'DriveApiError', kind: 'PERMISSION'});
+    expect(GoogleAuthService.clearCachedAccessToken).not.toHaveBeenCalled();
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -132,12 +135,25 @@ describe('DriveClient token lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('treats an unrecoverable 403 after retry as DriveAuthError', async () => {
+  it('keeps a permission-denied 403 after a token renewal as a permission error', async () => {
     fetchMock
       .mockResolvedValueOnce(response(401, {}, 'expired'))
       .mockResolvedValueOnce(response(403, {error: {message: 'insufficient permissions'}}));
 
-    await expect(listFolders('parent')).rejects.toBeInstanceOf(DriveAuthError);
+    await expect(listFolders('parent')).rejects.toMatchObject({name: 'DriveApiError', kind: 'PERMISSION'});
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [403, 'insufficientPermissions', 'DriveAuthError', 'SCOPE'],
+    [403, 'userRateLimitExceeded', 'DriveApiError', 'RATE_LIMIT'],
+    [403, 'accessNotConfigured', 'DriveApiError', 'OTHER'],
+    [404, 'notFound', 'DriveApiError', 'NOT_FOUND'],
+    [429, 'rateLimitExceeded', 'DriveApiError', 'RATE_LIMIT'],
+    [503, 'backendError', 'DriveApiError', 'SERVER'],
+  ])('classifies HTTP %i %s as %s %s without retrying', async (status, reason, name, kind) => {
+    fetchMock.mockResolvedValueOnce(response(status, {error: {message: 'x', errors: [{reason}]}}));
+    await expect(listFolders('parent')).rejects.toMatchObject({name, kind});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

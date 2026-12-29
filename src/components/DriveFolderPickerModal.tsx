@@ -28,6 +28,7 @@ import {Colors, Spacing, BorderRadius, Typography, Shadow} from '../theme';
 import * as DriveService from '../services/drive/DriveService';
 import type {DriveFile} from '../services/drive/DriveClient';
 import {DriveAuthError} from '../services/drive/DriveClient';
+import {driveErrorMessage} from '../services/drive/driveErrorMessages';
 import {useAppStore} from '../store/useAppStore';
 
 interface FolderStackItem {
@@ -77,13 +78,12 @@ export default function DriveFolderPickerModal({
       setFolders(items);
       useAppStore.setState({driveAccessChecked: true, driveNeedsReauth: false});
     } catch (e: unknown) {
-      const err = e as {message?: string};
       if (e instanceof DriveAuthError) {
         useAppStore.setState({driveNeedsReauth: true, driveAccessChecked: true});
         setError('Google Drive authorization needs attention. Reconnect Google Drive in Settings.');
         return;
       }
-      setError(err?.message ?? 'Failed to load folders.');
+      setError(driveErrorMessage(e, 'Failed to load folders.'));
     } finally {
       setLoading(false);
     }

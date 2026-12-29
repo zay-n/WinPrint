@@ -115,5 +115,28 @@ describe('DriveScreen workflow', () => {
     expect(t).toContain('Archive Pending');
     expect(t).toContain('Retry Move to Printed');
     expect(tree.root.findAll(n => n.props.accessibilityLabel === 'Select sales.csv')).toHaveLength(0);
+    expect(t).not.toContain('Reconnect Google Drive'); // reconnecting would not fix this one
+  });
+
+  it.each([
+    ['a new authorization failure', {archiveError: 'x', archiveNeedsReconnect: true}],
+    ['a record saved by the previous app version', {archiveError: 'Archive failed: Google Drive authorization needs attention.'}],
+  ])('offers Reconnect Google Drive for %s and then retries only the move', async (_name, failure) => {
+    const reconnectAndRetryArchive = jest.fn(async () => true);
+    useAppStore.setState({
+      reconnectAndRetryArchive,
+      queue: [{identity: 'f1::INVOICE::1', status: 'PRINTED', receipt: rcpt('1'), queuedAt: 0, completedAt: 1}],
+      csvProgress: {f1: {driveFileId: 'f1', sourceFolderId: 'src', expectedCount: 1, printedCount: 1, archiveStatus: 'FAILED', ...failure}},
+    });
+    await act(async () => {
+      tree = renderer.create(<DriveScreen navigation={{navigate} as any} route={{} as any} />);
+      await flush();
+    });
+    expect(texts(tree)).toContain('Retry Move to Printed');
+    await act(async () => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'Reconnect Google Drive' && typeof n.props.onPress === 'function')[0].props.onPress();
+      await flush();
+    });
+    expect(reconnectAndRetryArchive).toHaveBeenCalledWith('f1');
   });
 });

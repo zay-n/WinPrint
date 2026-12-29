@@ -4,6 +4,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Icon from '../../components/Icon';
 import { Colors, Spacing, BorderRadius, Typography, Shadow } from '../../theme';
 import { useAppStore } from '../../store/useAppStore';
+import { archiveNeedsReconnect } from '../../store/driveWorkflow';
 import type { QueueItem, CsvProgress } from '../../store/useAppStore';
 import type { HistoryScreenProps } from '../../navigation/types';
 
@@ -12,9 +13,23 @@ export default function HistoryScreen({ navigation }: HistoryScreenProps) {
   const csvProgress = useAppStore(s => s.csvProgress);
   const reprintHistory = useAppStore(s => s.reprintHistory);
   const retryArchive = useAppStore(s => s.retryArchive);
+  const reconnectAndRetryArchive = useAppStore(s => s.reconnectAndRetryArchive);
   const clearHistory = useAppStore(s => s.clearHistory);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const [tab, setTab] = useState<'receipts' | 'archives'>('receipts');
+
+  const handleReconnect = async (driveFileId: string) => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      if (!(await reconnectAndRetryArchive(driveFileId))) {
+        Alert.alert('Google Drive not reconnected', useAppStore.getState().driveError ?? 'Please try again.');
+      }
+    } finally {
+      setReconnecting(false);
+    }
+  };
 
   const printedItems = queue.filter(q => q.status === 'PRINTED').reverse();
 
@@ -77,7 +92,12 @@ export default function HistoryScreen({ navigation }: HistoryScreenProps) {
           keyExtractor={item => item.driveFileId}
           contentContainerStyle={styles.listContent}
           renderItem={({ item }) => (
-            <ArchiveProgressRow item={item} onRetry={() => retryArchive(item.driveFileId)} />
+            <ArchiveProgressRow
+              item={item}
+              reconnecting={reconnecting}
+              onRetry={() => retryArchive(item.driveFileId)}
+              onReconnect={() => void handleReconnect(item.driveFileId)}
+            />
           )}
           ListEmptyComponent={
             <View style={styles.emptyState}>
@@ -174,7 +194,12 @@ function HistoryItemRow({ item, attempts, onOpen }: { item: QueueItem; attempts:
   );
 }
 
-function ArchiveProgressRow({ item, onRetry }: { item: CsvProgress; onRetry: () => void }) {
+function ArchiveProgressRow({ item, reconnecting, onRetry, onReconnect }: {
+  item: CsvProgress;
+  reconnecting: boolean;
+  onRetry: () => void;
+  onReconnect: () => void;
+}) {
   const isFailed = item.archiveStatus === 'FAILED';
   const isPending = item.archiveStatus === 'PENDING' || item.archiveStatus === 'ARCHIVING';
   const statusLabel = isFailed ? 'Archive failed' : isPending
@@ -204,6 +229,17 @@ function ArchiveProgressRow({ item, onRetry }: { item: CsvProgress; onRetry: () 
 
       {isFailed && item.archiveError && (
         <Text style={styles.itemError}>{item.archiveError}</Text>
+      )}
+
+      {archiveNeedsReconnect(item) && (
+        <Pressable
+          style={({ pressed }) => [styles.retryBtn, pressed && styles.pressed]}
+          onPress={onReconnect}
+          disabled={reconnecting}
+          accessibilityLabel="Reconnect Google Drive">
+          <Icon name="google-drive" size={16} color={Colors.error} />
+          <Text style={styles.retryBtnText}>{reconnecting ? 'Reconnecting…' : 'Reconnect Google Drive'}</Text>
+        </Pressable>
       )}
 
       {isFailed && (

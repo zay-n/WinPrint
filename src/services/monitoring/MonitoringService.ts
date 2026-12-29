@@ -21,6 +21,7 @@ import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
 import type { EmitterSubscription } from 'react-native';
 import * as DriveService from '../drive/DriveService';
 import { DriveAuthError } from '../drive/DriveClient';
+import { driveErrorMessage } from '../drive/driveErrorMessages';
 
 // ---------------------------------------------------------------------------
 // Native module bridge
@@ -475,7 +476,7 @@ export async function handlePrintAction(intent: PrintIntentData): Promise<void> 
       store.addDeferredFileId(deferredEntryForIntent(intent));
       store.setMonitoringError('Google Drive authorization needs attention. Reconnect Google Drive in Settings.');
     } else {
-      store.setMonitoringError(`Print action failed: ${String(e)}`);
+      store.setMonitoringError(`Print action failed: ${driveErrorMessage(e, String(e))}`);
     }
   }
 }
@@ -539,7 +540,7 @@ export async function runReconciliation(): Promise<number> {
       store.setDriveNeedsReauth?.(true);
       store.setMonitoringError('Google Drive authorization needs attention. Reconnect Google Drive in Settings.');
     } else {
-      store.setMonitoringError(`Reconciliation failed: ${String(e)}`);
+      store.setMonitoringError(`Reconciliation failed: ${driveErrorMessage(e, String(e))}`);
     }
     return 0;
   } finally {

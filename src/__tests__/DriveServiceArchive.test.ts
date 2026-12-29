@@ -4,10 +4,7 @@ import {moveFile} from '../services/drive/DriveService';
 jest.mock('../services/drive/DriveClient', () => ({
   getFileMetadata: jest.fn(),
   moveFile: jest.fn(),
-  DriveApiError: class DriveApiError extends Error {
-    status: number;
-    constructor(status: number, message: string) { super(message); this.status = status; }
-  },
+  DriveApiError: jest.requireActual('../services/drive/DriveClient').DriveApiError,
 }));
 
 const folder = {id: 'printed', name: 'Printed', mimeType: 'application/vnd.google-apps.folder', parents: ['root']};

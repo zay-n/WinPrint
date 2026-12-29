@@ -35,7 +35,7 @@ import DriveFolderPickerModal from '../../components/DriveFolderPickerModal';
 import {Colors, Spacing, BorderRadius, Typography, Shadow} from '../../theme';
 import {useAppStore} from '../../store/useAppStore';
 import type {BatchProcessResult, CsvProgress} from '../../store/useAppStore';
-import {csvDisplayStatus, CSV_STATUS_LABEL} from '../../store/driveWorkflow';
+import {archiveNeedsReconnect, csvDisplayStatus, CSV_STATUS_LABEL} from '../../store/driveWorkflow';
 import type {CsvDisplayStatus} from '../../store/driveWorkflow';
 import type {DriveFile} from '../../services/drive/DriveClient';
 import type {DriveScreenProps} from '../../navigation/types';
@@ -74,6 +74,7 @@ export default function DriveScreen({navigation}: DriveScreenProps) {
   const processCsvFiles = useAppStore(s => s.processCsvFiles);
   const batchProgress = useAppStore(s => s.batchProgress);
   const retryArchive = useAppStore(s => s.retryArchive);
+  const reconnectAndRetryArchive = useAppStore(s => s.reconnectAndRetryArchive);
   const processingFileId = useAppStore(s => s.processingFileId);
   const parseLoading = useAppStore(s => s.parseLoading);
   const csvError = useAppStore(s => s.csvError);
@@ -219,6 +220,18 @@ export default function DriveScreen({navigation}: DriveScreenProps) {
     setRetryingId(fileId);
     try {
       await retryArchive(fileId);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const handleReconnectArchive = async (fileId: string) => {
+    if (retryingId) return;
+    setRetryingId(fileId);
+    try {
+      if (!(await reconnectAndRetryArchive(fileId))) {
+        Alert.alert('Google Drive not reconnected', useAppStore.getState().driveError ?? 'Please try again.');
+      }
     } finally {
       setRetryingId(null);
     }
@@ -456,6 +469,7 @@ export default function DriveScreen({navigation}: DriveScreenProps) {
                   onToggle={() => toggleFile(file.id)}
                   retrying={retryingId === file.id}
                   onRetryArchive={() => void handleRetryArchive(file.id)}
+                  onReconnect={() => void handleReconnectArchive(file.id)}
                 />
               ))
             )}
@@ -698,6 +712,7 @@ function IncomingFileCard({
   onToggle,
   retrying,
   onRetryArchive,
+  onReconnect,
 }: {
   file: DriveFile;
   status: CsvDisplayStatus;
@@ -709,6 +724,7 @@ function IncomingFileCard({
   onToggle: () => void;
   retrying: boolean;
   onRetryArchive: () => void;
+  onReconnect: () => void;
 }) {
   const receiptCount = progress && progress.expectedCount > 0
     ? `${progress.expectedCount} receipt${progress.expectedCount === 1 ? '' : 's'}`
@@ -739,6 +755,16 @@ function IncomingFileCard({
         </Text>
         {canRetryArchive && progress?.archiveError ? (
           <Text style={styles.errorDetail}>{progress.archiveError}</Text>
+        ) : null}
+        {canRetryArchive && archiveNeedsReconnect(progress) ? (
+          <Pressable
+            style={({pressed}) => [styles.outlineBtn, retrying && styles.btnDisabled, pressed && styles.pressed]}
+            onPress={onReconnect}
+            disabled={retrying}
+            accessibilityLabel="Reconnect Google Drive">
+            <Icon name="google-drive" size={18} color={Colors.warning} />
+            <Text style={styles.outlineBtnText}>Reconnect Google Drive</Text>
+          </Pressable>
         ) : null}
         {canRetryArchive ? (
           <RetryArchiveButton retrying={retrying} onPress={onRetryArchive} />
